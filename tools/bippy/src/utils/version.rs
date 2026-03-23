@@ -6,8 +6,10 @@ use crate::models::{CpeMatch, CpeNodes, VersionRange};
 use crate::policy;
 use cve_utils::dyad::DyadEntry;
 use cve_utils::version_utils::compare_kernel_versions;
+use cve_utils::version_utils::next_mainline_version;
 use cve_utils::version_utils::version_is_mainline;
 use log::debug;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 /// Determine the default status for CVE entries based on the dyad entries.
@@ -16,41 +18,129 @@ pub fn determine_default_status(entries: &[DyadEntry]) -> &'static str {
     policy::determine_default_status(entries)
 }
 
-/// Generate CPE ranges for the CVE JSON format
+/// Generate non-overlapping CPE ranges for the CVE JSON format.
+///
+/// Produces tiled version ranges so that no two ranges overlap. When a
+/// vulnerability has fixes in multiple stable branches (the common case),
+/// each range covers from the end of the previous stable branch to the
+/// current fix, rather than all starting from the introducing version.
 pub fn generate_cpe_ranges(entries: &[DyadEntry]) -> Vec<CpeNodes> {
-    let mut cpe_nodes: Vec<CpeNodes> = vec![];
-    let mut node = CpeNodes {
-        operator: "OR".to_string(),
-        negate: false,
-        cpe_match: vec![],
-    };
+    let cpe_criteria = "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*";
+    let mut cpe_match_list: Vec<CpeMatch> = vec![];
 
-    for entry in entries {
-        // Skip entries that don't represent actual vulnerability windows
-        // (see policy.rs for detailed explanation)
-        if !policy::entry_should_be_included(entry) {
+    // Step 1: Filter to includable entries
+    let included: Vec<&DyadEntry> = entries
+        .iter()
+        .filter(|e| policy::entry_should_be_included(e))
+        .collect();
+
+    // Step 2: Separate fixed and unfixed entries
+    let mut fixed: Vec<&DyadEntry> = included
+        .iter()
+        .filter(|e| e.fixed.version() != "0")
+        .copied()
+        .collect();
+    let unfixed: Vec<&DyadEntry> = included
+        .iter()
+        .filter(|e| e.fixed.version() == "0")
+        .copied()
+        .collect();
+
+    // Step 3: Sort fixed entries by fix version ascending
+    fixed.sort_by(|a, b| compare_kernel_versions(&a.fixed.version(), &b.fixed.version()));
+
+    // Step 4: Check if a mainline fix exists (last sorted entry is mainline)
+    let has_mainline_fix = fixed
+        .last()
+        .is_some_and(|e| version_is_mainline(&e.fixed.version()));
+
+    // Step 5: Process fixed entries with a cursor to produce non-overlapping ranges
+    let mut cursor: Option<String> = None;
+
+    for entry in &fixed {
+        let natural_start = entry.vulnerable.version();
+        let end = entry.fixed.version();
+
+        // Determine start: use cursor if natural_start would cause overlap
+        let start = if natural_start == "0" {
+            // Unknown introduction point — leave versionStartIncluding empty
+            String::new()
+        } else if let Some(ref c) = cursor {
+            if compare_kernel_versions(&natural_start, c) != Ordering::Less {
+                // natural_start >= cursor: no overlap
+                natural_start
+            } else {
+                // natural_start < cursor: would overlap, use cursor
+                c.clone()
+            }
+        } else {
+            natural_start
+        };
+
+        // Skip empty or inverted ranges
+        if !start.is_empty()
+            && compare_kernel_versions(&start, &end) != Ordering::Less
+        {
+            // Update cursor anyway — this fix version still covers version space
+            cursor = Some(compute_next_cursor(&end));
             continue;
         }
 
-        // Our CPE ranges are very simple, if we have a starting point of the vulnerability, we
-        // document that, and if we have an end point, we document that.  Nothing fancy.
-        let mut cpe_match: CpeMatch = CpeMatch {
+        cpe_match_list.push(CpeMatch {
             vulnerable: true,
-            criteria: "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*".to_string(),
+            criteria: cpe_criteria.to_string(),
+            version_start_including: start,
+            version_end_excluding: end.clone(),
             ..Default::default()
-        };
+        });
 
-        if entry.vulnerable.version() != "0" {
-            cpe_match.version_start_including = entry.vulnerable.version();
-        }
-        if entry.fixed.version() != "0" {
-            cpe_match.version_end_excluding = entry.fixed.version();
-        }
-        node.cpe_match.push(cpe_match);
+        // Advance cursor past this fix
+        cursor = Some(compute_next_cursor(&end));
     }
 
-    cpe_nodes.push(node);
-    cpe_nodes
+    // Step 6: Handle unfixed entries
+    if !has_mainline_fix {
+        for entry in &unfixed {
+            let natural_start = entry.vulnerable.version();
+
+            let start = if natural_start == "0" {
+                String::new()
+            } else if let Some(ref c) = cursor {
+                if compare_kernel_versions(&natural_start, c) != Ordering::Less {
+                    natural_start
+                } else {
+                    c.clone()
+                }
+            } else {
+                natural_start
+            };
+
+            cpe_match_list.push(CpeMatch {
+                vulnerable: true,
+                criteria: cpe_criteria.to_string(),
+                version_start_including: start,
+                version_end_excluding: String::new(), // unbounded
+                ..Default::default()
+            });
+        }
+    }
+
+    vec![CpeNodes {
+        operator: "OR".to_string(),
+        negate: false,
+        cpe_match: cpe_match_list,
+    }]
+}
+
+/// Compute the cursor value after processing a fix version.
+/// For stable fixes, the cursor is the next mainline version after the branch.
+/// For mainline fixes, the cursor is the fix version itself.
+fn compute_next_cursor(fix_version: &str) -> String {
+    if version_is_mainline(fix_version) {
+        fix_version.to_string()
+    } else {
+        next_mainline_version(fix_version).unwrap_or_else(|| fix_version.to_string())
+    }
 }
 
 /// Generate git ranges for the CVE JSON format
@@ -1054,5 +1144,194 @@ mod tests {
             git_versions[0].less_than,
             Some("2b503c8598d1b232e7fc7526bce9326d92331541".to_string())
         );
+    }
+
+    // =========================================================================
+    // Non-overlapping CPE range tests
+    // =========================================================================
+
+    // Helper that bypasses git ID validation for test entries
+    fn test_dyad_entry(s: &str) -> DyadEntry {
+        DyadEntry::new_no_validate(s).unwrap()
+    }
+
+    /// Test the core fix: multi-branch same-vuln-version produces non-overlapping ranges.
+    /// Modeled after CVE-2026-22976 (vuln=3.0, fixes across 7 stable branches).
+    #[test]
+    fn test_generate_cpe_ranges_multi_branch_non_overlapping() {
+        let entries = vec![
+            test_dyad_entry("3.0:aa:5.10.248:bb"),
+            test_dyad_entry("3.0:aa:5.15.198:cc"),
+            test_dyad_entry("3.0:aa:6.1.161:dd"),
+            test_dyad_entry("3.0:aa:6.6.121:ee"),
+            test_dyad_entry("3.0:aa:6.12.66:ff"),
+            test_dyad_entry("3.0:aa:6.18.6:11"),
+            test_dyad_entry("3.0:aa:6.19:22"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        assert_eq!(cpe_nodes.len(), 1);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        // Last entry (fix=6.19 mainline) produces empty range [6.19, 6.19) → skipped
+        assert_eq!(matches.len(), 6, "Expected 6 non-overlapping ranges (mainline fix range skipped)");
+
+        // Verify each range
+        assert_eq!(matches[0].version_start_including, "3.0");
+        assert_eq!(matches[0].version_end_excluding, "5.10.248");
+
+        assert_eq!(matches[1].version_start_including, "5.11");
+        assert_eq!(matches[1].version_end_excluding, "5.15.198");
+
+        assert_eq!(matches[2].version_start_including, "5.16");
+        assert_eq!(matches[2].version_end_excluding, "6.1.161");
+
+        assert_eq!(matches[3].version_start_including, "6.2");
+        assert_eq!(matches[3].version_end_excluding, "6.6.121");
+
+        assert_eq!(matches[4].version_start_including, "6.7");
+        assert_eq!(matches[4].version_end_excluding, "6.12.66");
+
+        assert_eq!(matches[5].version_start_including, "6.13");
+        assert_eq!(matches[5].version_end_excluding, "6.18.6");
+
+        // Verify no two ranges overlap
+        for i in 0..matches.len() - 1 {
+            assert!(
+                cve_utils::version_utils::compare_kernel_versions(
+                    &matches[i].version_end_excluding,
+                    &matches[i + 1].version_start_including
+                ) != std::cmp::Ordering::Greater,
+                "Range {} end ({}) overlaps with range {} start ({})",
+                i,
+                matches[i].version_end_excluding,
+                i + 1,
+                matches[i + 1].version_start_including
+            );
+        }
+    }
+
+    /// Test version boundary crossing: fix in 5.19.x should produce next range starting at 6.0.
+    #[test]
+    fn test_generate_cpe_ranges_version_boundary() {
+        let entries = vec![
+            test_dyad_entry("4.9:aa:5.19.17:bb"),
+            test_dyad_entry("4.9:aa:6.1.5:cc"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].version_start_including, "4.9");
+        assert_eq!(matches[0].version_end_excluding, "5.19.17");
+        // After 5.19.x, next mainline is 6.0 (not 5.20)
+        assert_eq!(matches[1].version_start_including, "6.0");
+        assert_eq!(matches[1].version_end_excluding, "6.1.5");
+    }
+
+    /// Test mixed vulnerable versions: entries with different introducing versions
+    /// on different branches should produce non-overlapping ranges.
+    #[test]
+    fn test_generate_cpe_ranges_mixed_vulnerable_versions() {
+        let entries = vec![
+            test_dyad_entry("5.4.138:aa:5.4.232:bb"),
+            test_dyad_entry("5.10.56:cc:5.10.168:dd"),
+            test_dyad_entry("5.14:ee:5.15.93:ff"),
+            test_dyad_entry("5.14:ee:6.1.11:11"),
+            test_dyad_entry("5.14:ee:6.2:22"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        // Stable-only entries have non-overlapping natural ranges
+        // The 5.14 entries need cursor-based de-overlapping
+        assert_eq!(matches.len(), 4, "Expected 4 ranges (mainline fix range skipped)");
+
+        assert_eq!(matches[0].version_start_including, "5.4.138");
+        assert_eq!(matches[0].version_end_excluding, "5.4.232");
+
+        assert_eq!(matches[1].version_start_including, "5.10.56");
+        assert_eq!(matches[1].version_end_excluding, "5.10.168");
+
+        assert_eq!(matches[2].version_start_including, "5.14");
+        assert_eq!(matches[2].version_end_excluding, "5.15.93");
+
+        // After 5.15.93, cursor moves to 5.16; next entry vuln=5.14 < 5.16, so start=5.16
+        assert_eq!(matches[3].version_start_including, "5.16");
+        assert_eq!(matches[3].version_end_excluding, "6.1.11");
+
+        // fix=6.2 (mainline) with cursor at 6.2 → empty range [6.2, 6.2) → skipped
+    }
+
+    /// Test unfixed entries are excluded when a mainline fix exists.
+    #[test]
+    fn test_generate_cpe_ranges_unfixed_with_mainline_fix() {
+        let entries = vec![
+            test_dyad_entry("5.11:aa:6.6.125:bb"),
+            test_dyad_entry("5.11:aa:6.19:cc"),
+            // Unfixed on old branch — should be excluded since mainline fix exists
+            test_dyad_entry("4.9.327:dd:0:0"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        // Two fixed ranges: [5.11, 6.6.125) and [6.7, 6.19)
+        // Mainline 6.19 is a valid end, not an empty range since cursor was at 6.7
+        // Unfixed entry excluded since mainline fix exists
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].version_start_including, "5.11");
+        assert_eq!(matches[0].version_end_excluding, "6.6.125");
+        assert_eq!(matches[1].version_start_including, "6.7");
+        assert_eq!(matches[1].version_end_excluding, "6.19");
+
+        // No unbounded ranges
+        assert!(matches.iter().all(|m| !m.version_end_excluding.is_empty()));
+    }
+
+    /// Test unfixed entries are included when no mainline fix exists.
+    #[test]
+    fn test_generate_cpe_ranges_unfixed_without_mainline_fix() {
+        let entries = vec![
+            test_dyad_entry("5.11:aa:5.15.93:bb"),
+            // Unfixed on a different branch
+            test_dyad_entry("5.17.3:cc:0:0"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        // Fixed range + unfixed range
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].version_start_including, "5.11");
+        assert_eq!(matches[0].version_end_excluding, "5.15.93");
+
+        // Unfixed: 5.17.3 > cursor (5.16), so natural start is used
+        assert_eq!(matches[1].version_start_including, "5.17.3");
+        assert_eq!(matches[1].version_end_excluding, ""); // unbounded
+    }
+
+    /// Test that unfixed entries below the cursor get de-overlapped.
+    #[test]
+    fn test_generate_cpe_ranges_unfixed_cursor_deoverlap() {
+        let entries = vec![
+            test_dyad_entry("4.9:aa:6.6.125:bb"),
+            // Unfixed on old branch, vuln version below cursor
+            test_dyad_entry("5.4.53:cc:0:0"),
+        ];
+
+        let cpe_nodes = generate_cpe_ranges(&entries);
+        let matches = &cpe_nodes[0].cpe_match;
+
+        // Fixed range + unfixed range with cursor-adjusted start
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].version_start_including, "4.9");
+        assert_eq!(matches[0].version_end_excluding, "6.6.125");
+
+        // Unfixed: 5.4.53 < cursor (6.7), so start = cursor
+        assert_eq!(matches[1].version_start_including, "6.7");
+        assert_eq!(matches[1].version_end_excluding, "");
     }
 }

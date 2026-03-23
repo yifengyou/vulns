@@ -238,6 +238,60 @@ pub fn get_rc_number(version: &str) -> Option<u32> {
     KernelVersion::from_str(version).ok()?.rc_num
 }
 
+/// Given a stable-branch kernel version (e.g., "5.15.201"), return the next
+/// mainline release version (e.g., "5.16"). Returns `None` for mainline versions
+/// since they are terminal (no gap after them in CPE terms).
+///
+/// Handles known major version boundary jumps (e.g., 5.19 → 6.0).
+#[must_use]
+pub fn next_mainline_version(version: &str) -> Option<String> {
+    let kv = KernelVersion::from_str(version).ok()?;
+
+    // Mainline versions are terminal — no "next" needed
+    if kv.is_mainline() {
+        return None;
+    }
+
+    let major = kv.major_version();
+
+    // Known version boundary jumps: (major, minor) → next version
+    // These are historical facts that will never change.
+    // 2.6.x series: 2.6.39 → 3.0
+    // Modern series: X.Y → (X+1).0 at specific boundaries
+    static BOUNDARIES: &[(&str, &str)] = &[
+        ("2.6.39", "3.0"),
+        ("3.19", "4.0"),
+        ("4.20", "5.0"),
+        ("5.19", "6.0"),
+        ("6.19", "7.0"),
+    ];
+
+    // Check if this version's major is a boundary
+    for &(boundary_major, next) in BOUNDARIES {
+        if major == boundary_major {
+            return Some(next.to_string());
+        }
+    }
+
+    // Default: increment the minor component
+    // Parse X.Y from the major version
+    let parts: Vec<&str> = major.split('.').collect();
+    match parts.len() {
+        2 => {
+            // Modern kernel: X.Y → X.(Y+1)
+            let x: u32 = parts[0].parse().ok()?;
+            let y: u32 = parts[1].parse().ok()?;
+            Some(format!("{}.{}", x, y + 1))
+        }
+        3 if parts[0] == "2" && parts[1] == "6" => {
+            // 2.6.x kernel: 2.6.Z → 2.6.(Z+1)
+            let z: u32 = parts[2].parse().ok()?;
+            Some(format!("2.6.{}", z + 1))
+        }
+        _ => None,
+    }
+}
+
 /// Compare two kernel versions
 #[must_use]
 pub fn compare_kernel_versions(version1: &str, version2: &str) -> Ordering {
@@ -436,5 +490,67 @@ mod tests {
         assert_eq!(version_utils::get_rc_number("6.8-rc"), Some(0));
         assert_eq!(version_utils::get_rc_number("6.8"), None);
         assert_eq!(version_utils::get_rc_number("6.8.1"), None);
+    }
+
+    // --- next_mainline_version ---
+
+    #[test]
+    fn test_next_mainline_version_stable() {
+        assert_eq!(
+            version_utils::next_mainline_version("5.15.201"),
+            Some("5.16".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("6.1.164"),
+            Some("6.2".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("6.6.125"),
+            Some("6.7".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("6.12.72"),
+            Some("6.13".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("6.18.9"),
+            Some("6.19".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("4.19.323"),
+            Some("4.20".to_string())
+        );
+    }
+
+    #[test]
+    fn test_next_mainline_version_boundaries() {
+        assert_eq!(
+            version_utils::next_mainline_version("5.19.17"),
+            Some("6.0".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("4.20.17"),
+            Some("5.0".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("3.19.8"),
+            Some("4.0".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("2.6.39.4"),
+            Some("3.0".to_string())
+        );
+        assert_eq!(
+            version_utils::next_mainline_version("6.19.5"),
+            Some("7.0".to_string())
+        );
+    }
+
+    #[test]
+    fn test_next_mainline_version_mainline_returns_none() {
+        assert_eq!(version_utils::next_mainline_version("6.19"), None);
+        assert_eq!(version_utils::next_mainline_version("5.16"), None);
+        assert_eq!(version_utils::next_mainline_version("6.0"), None);
+        assert_eq!(version_utils::next_mainline_version("2.6.39"), None);
     }
 }
